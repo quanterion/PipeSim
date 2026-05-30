@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { nodes, edges, MAX_RUN_MS, scaledDurationMs } from './pipeline.js';
 import { STATES } from './states.js';
 import RunsListPage from './RunsListPage.jsx';
@@ -12,6 +12,63 @@ const PARENTS = (() => {
 })();
 
 const TICK_MS = 100;
+const STORAGE_KEY = 'pipesim.runs.v1';
+
+function loadRuns() {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    const nowMs = performance.now();
+    const nowDate = Date.now();
+    return arr.map(r => {
+      const startedAt = r.startedAt ? new Date(r.startedAt) : new Date();
+      const endedAt = r.endedAt ? new Date(r.endedAt) : null;
+      const base = { ...r, startedAt, endedAt };
+      if (base.status !== 'In progress') return base;
+
+      // Resume: rebuild the session-only timestamps so the tick loop continues
+      // from the saved progress instead of restarting from zero.
+      const elapsedSinceStart = Math.max(0, nowDate - startedAt.getTime());
+      const startedAtMs = nowMs - elapsedSinceStart;
+      const progress = { ...(base.progress || {}) };
+      const starts = {};
+      Object.entries(base.statuses || {}).forEach(([id, st]) => {
+        if (st === STATES.RUNNING) {
+          const dur = scaledDurationMs(id, 1);
+          const p = Math.min(0.999, progress[id] ?? 0);
+          starts[id] = nowMs - p * dur;
+        }
+      });
+      return {
+        ...base,
+        startedAtMs,
+        progress,
+        starts,
+        log: [
+          `[${new Date().toLocaleTimeString()}] Run resumed after page reload`,
+          ...(base.log || []),
+        ].slice(0, 300),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveRuns(runs) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    // Drop session-only fields. `progress` IS persisted so an in-progress run
+    // can resume from where it left off after a reload.
+    const slim = runs.map(({ startedAtMs, starts, ...rest }) => rest);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+  } catch {
+    /* quota or serialization error — ignore */
+  }
+}
 
 function initialStatuses() {
   const s = {};
@@ -127,7 +184,7 @@ function advanceRun(run, now, speed, failureRate) {
 }
 
 export default function App() {
-  const [runs, setRuns] = useState([]);
+  const [runs, setRuns] = useState(loadRuns);
   const [view, setView] = useState({ name: 'list' });
   const [speed, setSpeed] = useState(1);
   const [failureRate, setFailureRate] = useState(0);
@@ -138,6 +195,23 @@ export default function App() {
   useEffect(() => { failureRef.current = failureRate; }, [failureRate]);
 
   const hasActiveRun = runs.some(r => r.status === 'In progress');
+
+  // Persist runs to localStorage when their identity or final status changes.
+  const persistKey = useMemo(
+    () => runs.map(r => `${r.id}:${r.status}`).join('|'),
+    [runs],
+  );
+  useEffect(() => { saveRuns(runs); }, [persistKey]);
+
+  // While a run is active, also snapshot periodically so progress survives a
+  // reload. The tick loop runs every 100 ms; saving every second is plenty.
+  const runsRef = useRef(runs);
+  useEffect(() => { runsRef.current = runs; });
+  useEffect(() => {
+    if (!hasActiveRun) return undefined;
+    const id = setInterval(() => saveRuns(runsRef.current), 1000);
+    return () => clearInterval(id);
+  }, [hasActiveRun]);
 
   // Single tick loop drives all in-progress runs forward.
   useEffect(() => {

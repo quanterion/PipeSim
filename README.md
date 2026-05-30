@@ -1,6 +1,6 @@
 # Pipeline Simulator
 
-A React app that simulates execution of a multi-stage pipeline (modeled after the CMAS Azure Data Factory activity-run view).
+A React app that simulates execution of a multi-stage pipeline
 
 ## Run
 
